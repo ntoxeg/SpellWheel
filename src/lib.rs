@@ -7,6 +7,8 @@ mod debugging;
 mod keyboard;
 mod icons;
 mod settings;
+mod slowdown;
+mod sync;
 pub mod items;
 pub mod paths;
 pub mod gamepad;
@@ -21,7 +23,7 @@ pub mod font;
 pub mod glyphs;
 pub mod game_interface;
 
-use crate::await_seamless::{await_seamless, is_seamless_coop_active};
+use crate::await_seamless::await_seamless;
 use crate::debugging::{add_to_screen_debug, commit_screen_debug, is_debugging, run_every, run_once};
 use crate::gamepad::{GamepadState, set_gamepad_state, update_gamepad_state};
 use crate::glyphs::font_manager::FontManager;
@@ -82,10 +84,15 @@ pub fn hwnd() -> windows::Win32::Foundation::HWND {
 /// # Safety
 ///
 /// This is exposed this way such that windows LoadLibrary API can call it. Do not call this yourself.
-pub unsafe extern "C" fn DllMain(hmodule: usize, reason: u32) -> bool {
+pub unsafe extern "C" fn DllMain(hmodule: usize, reason: u32, reserved: usize) -> bool {
     match reason {
         DLL_PROCESS_ATTACH => { std::thread::spawn(move || init(hmodule)); },
-        DLL_PROCESS_DETACH => deinit(),
+        // `reserved` is only null if the DLL gets unloaded. If the process is terminating instead, the
+        // thread-locals are already destroyed, so even logging would abort it
+        DLL_PROCESS_DETACH if reserved == 0 => {
+            slowdown::restore_on_unload();
+            deinit()
+        },
         _ => {}
     }
 
@@ -96,9 +103,9 @@ fn init(hmodule: usize) {
     HMODULE.set(hmodule).expect("Could not set HMODULE");
     // Fix for Seamless crash
     std::thread::sleep(Duration::from_secs_f32(Settings::read_or_default().timing_offset));
-    if is_seamless_coop_active() {
-        await_seamless();
-    }
+    // Not only if Seamless is loaded: the check used to be inverted, and it looked for a DLL name that current
+    // versions no longer use, so practically everyone has been waiting here
+    await_seamless();
 
     let (filter, reload_handle) = Layer::new(LevelFilter::INFO);
 
@@ -174,9 +181,13 @@ fn start(reload_handle: Handle<LevelFilter, Registry>) {
     }
     tracing::info!("Running task");
     tasks.run_recurring(
-        move |fd4: &FD4TaskData| tick(fd4, &reload_handle),
+        move |fd4: &FD4TaskData| {
+            tick(fd4, &reload_handle);
+            guard!(slowdown::apply(););
+        },
         CSTaskGroupIndex::MenuMan
     );
+    settings::start_hot_reload();
 }
 
 lazy_static!(
@@ -403,5 +414,6 @@ fn tick(_fd4: &FD4TaskData, reload_handle: &Handle<LevelFilter, Registry>) {
         commit_screen_debug();
         reset_scroll();
         TICK.fetch_add(1, Ordering::Relaxed);
+        slowdown::request(selected_wheel_type, &settings);
     );
 }

@@ -49,6 +49,21 @@ controller_wheel_open_delay = 0.5
 # Whether to switch instantly to the selected spell or wait until the wheel is closed. Default is true.
 switch_instantly = true
 
+# Whether to slow the game down while the spell / item wheel is open. Default is true.
+# Never slows the game down while Seamless Co-op is loaded, since that would desync the session.
+slowdown_enabled = true
+
+# The game speed while a wheel is open. 1.0 is normal speed, so 0.25 means a quarter of it.
+# Limited to 0.01 - 1.0. Default is 0.25.
+slowdown_factor = 0.25
+
+# A different game speed for the item wheel, with the same limits as slowdown_factor.
+# Uses slowdown_factor if this isn't set, which is the default.
+# item_slowdown_factor = 0.5
+
+# How many seconds it takes to slow down and to get back to normal speed. Use 0.0 to switch instantly. Default is 0.15.
+slowdown_ease_time = 0.15
+
 # How to display the names of the items. "show" to show them on each item, "center" to show the selected item,
 # and "hide" to hide them completely. Default is "show"
 item_names = "show"

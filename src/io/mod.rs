@@ -4,6 +4,7 @@ use crate::io::bindings::{set_spell_bindings, Bindings, set_item_bindings, Press
 use crate::keyboard::KEYS;
 use crate::rendering::wheel_renderer::WheelType;
 use crate::settings::{InputType, Settings};
+use crate::settings::display_settings::display_settings_open;
 use crate::{in_menus, keyboard};
 use eldenring::cs::{CSInGamePad, UserInputKey};
 use eldenring::fd4::FD4PadManager;
@@ -40,11 +41,28 @@ pub fn selected_wheel_type() -> WheelType {
 	io_selected_wheel_type(pad)
 }
 
+/// Whether the key or mouse button of Event Action is held. Pressing a switch key along with it is the
+/// game's shortcut for pouch items.
+pub fn is_event_action_held() -> bool {
+	let pad = unsafe { FD4PadManager::instance().ok()
+		.and_then(FD4PadManager::get_in_game_pad) };
+	pad.is_some_and(|pad| {
+		let status = Bindings::from_pad(pad)
+			.get_input_bindings(pad, &UserInputKey::EventAction)
+			.pressed_status(None);
+		status.key() || status.mouse()
+	})
+}
+
 pub fn io_selected_wheel_type(pad: Option<&CSInGamePad>) -> WheelType {
 	if in_menus() {
 		if is_debugging() {
 			add_to_screen_debug("Player in menus".to_string());
 		}
+		return WheelType::None;
+	}
+	// The arrow keys move the text cursor in there, and they're also the default switch keys
+	if display_settings_open() {
 		return WheelType::None;
 	}
 
@@ -94,7 +112,7 @@ pub fn io_selected_wheel_type(pad: Option<&CSInGamePad>) -> WheelType {
 		*prev_item_status = current_item_status;
 
 		if settings.spell_wheel_enabled {
-			if (spell_status.key() || spell_status.mouse()) && settings.spells_key.to_lowercase() == "ingame" {
+			if (spell_status.key() || spell_status.mouse()) && settings.spells_key_ingame() {
 				set_last_open_is_controller(false);
 				return WheelType::Spells;
 			}
@@ -109,7 +127,7 @@ pub fn io_selected_wheel_type(pad: Option<&CSInGamePad>) -> WheelType {
 		}
 
 		if settings.item_wheel_enabled {
-			if (item_status.key() || item_status.mouse()) && settings.quick_items_key.to_lowercase() == "ingame" {
+			if (item_status.key() || item_status.mouse()) && settings.quick_items_key_ingame() {
 				set_last_open_is_controller(false);
 				return WheelType::QuickItems;
 			}

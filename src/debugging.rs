@@ -7,6 +7,7 @@ use lazy_static::lazy_static;
 use pmod::fmg::MsgRepository;
 use crate::settings::Settings;
 use crate::items::{read_utf16_string, Item};
+use crate::sync::MutexExt;
 
 #[allow(unused)]
 pub unsafe fn hacked_lookup_table_lol(metadata: &ParamFileMetadata) -> &[[u32; 2]] {
@@ -169,7 +170,7 @@ lazy_static!(
 );
 
 pub fn add_to_screen_debug(add: String) {
-    SCREEN_DEBUG.lock().expect("Couldn't get SCREEN_DEBUG").push(add);
+    SCREEN_DEBUG.lock_or_recover().push(add);
 }
 
 pub fn commit_screen_debug() {

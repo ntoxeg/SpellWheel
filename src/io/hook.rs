@@ -74,8 +74,6 @@ static INPUT_HOOKS: [OnceLock<GenericDetour<GenericHookFn>>; NUM_HOOKS] = [const
 
 unsafe extern "C" fn generic_hook<const I: usize>(a: usize, b: usize, c: usize, d: usize) -> usize {
 	let settings = Settings::read_or_default();
-	let items_key_ingame = settings.quick_items_key.to_lowercase() == "ingame";
-	let spells_key_ingame = settings.spells_key.to_lowercase() == "ingame";
 
 	let target = &INPUT_HOOK_TARGETS[I];
 
@@ -103,7 +101,7 @@ unsafe extern "C" fn generic_hook<const I: usize>(a: usize, b: usize, c: usize, 
 				ignore = false;
 			}
 			// Cycle if pressed in-game key while control is not in-game
-			if (items_pressed.key() || items_pressed.mouse()) && !items_key_ingame {
+			if (items_pressed.key() || items_pressed.mouse()) && !settings.quick_items_key_ingame() {
 				ignore = false;
 			}
 			// Cycle if pressed button for less than opening time
@@ -120,7 +118,7 @@ unsafe extern "C" fn generic_hook<const I: usize>(a: usize, b: usize, c: usize, 
 				ignore = false;
 			}
 			// Cycle if pressed in-game key while control is not in-game
-			if (spells_pressed.key() || spells_pressed.mouse()) && !spells_key_ingame {
+			if (spells_pressed.key() || spells_pressed.mouse()) && !settings.spells_key_ingame() {
 				ignore = false;
 			}
 			// Cycle if pressed button for less than opening time

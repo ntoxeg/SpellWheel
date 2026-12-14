@@ -17,7 +17,7 @@ use crate::game_interface::queue_use_quick_item;
 use crate::gamepad::using_controller;
 use crate::icons::texture_manager::TextureManager;
 use crate::rendering::popup_renderer::{add_popup, draw_popups};
-use crate::settings::display_settings::DisplaySettings;
+use crate::settings::display_settings::{DisplaySettings, display_settings_open};
 
 pub struct RenderHook {
     font: FontId,
@@ -125,7 +125,10 @@ impl ImguiRenderLoop for RenderHook {
 
             if (self.prev_type != WheelType::None) && (wheel_type == WheelType::None) {
                 let item_highlighted = self.display_quick_items.iter().any(|di| di.is_highlighted);
-                if self.prev_type == WheelType::QuickItems && settings.use_item_on_release && item_highlighted {
+                // Opening the settings editor closes the wheel as well, but that's not a release
+                if self.prev_type == WheelType::QuickItems && settings.use_item_on_release && item_highlighted
+                    && !display_settings_open() {
+
                     queue_use_quick_item();
                 }
                 if !using_controller() && settings.center_on_close {

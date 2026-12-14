@@ -1,11 +1,14 @@
 pub mod display_settings;
 pub mod visual_toml_parser;
 
-use crate::debugging::{run_every, run_once};
+use crate::debugging::run_once;
+use arc_swap::ArcSwap;
 use lazy_static::lazy_static;
-use std::fs::{read_to_string, write};
-use std::sync::{Arc, RwLock, RwLockReadGuard};
-use std::time::Duration;
+use std::fs::{metadata, read_to_string, write};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 use crate::paths;
 
 macro_rules! settings {
@@ -17,8 +20,9 @@ macro_rules! settings {
         #[derive(Clone)]
         pub struct Settings {
             $(
-                pub $name: $t
-            ),*
+                pub $name: $t,
+            )*
+            parsed: ParsedSettings,
         }
 
         impl<'de> serde::Deserialize<'de> for Settings {
@@ -47,6 +51,7 @@ macro_rules! settings {
                             }
                         }
 
+                        this.parsed = ParsedSettings::new(&this);
                         Ok(this)
                     }
                 }
@@ -57,11 +62,14 @@ macro_rules! settings {
 
         impl Default for Settings {
             fn default() -> Self {
-                Self {
+                let mut this = Self {
                     $(
-                        $name: $name()
-                    ),*
-                }
+                        $name: $name(),
+                    )*
+                    parsed: ParsedSettings::default(),
+                };
+                this.parsed = ParsedSettings::new(&this);
+                this
             }
         }
     };
@@ -82,6 +90,10 @@ settings!(
     controller_wheel_open_delay: f32,
     center_on_close: bool,
     switch_instantly: bool,
+    slowdown_enabled: bool,
+    slowdown_factor: f32,
+    item_slowdown_factor: Option<f32>,
+    slowdown_ease_time: f32,
     item_names: String,
     text_shadows: bool,
     icon_tint: [f32; 4],
@@ -156,6 +168,22 @@ pub const fn switch_instantly() -> bool {
     true
 }
 
+pub const fn slowdown_enabled() -> bool {
+    true
+}
+
+pub const fn slowdown_factor() -> f32 {
+    0.25
+}
+
+pub const fn item_slowdown_factor() -> Option<f32> {
+    None
+}
+
+pub const fn slowdown_ease_time() -> f32 {
+    0.15
+}
+
 pub fn item_names() -> String {
     "show".to_string()
 }
@@ -220,8 +248,9 @@ pub const fn force_rgba() -> bool {
     false
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ItemNames {
+    #[default]
     Show,
     Center,
     Hide
@@ -238,9 +267,10 @@ impl<S: AsRef<str>> From<S> for ItemNames {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Style {
     Simple,
+    #[default]
     Pretty
 }
 
@@ -254,8 +284,9 @@ impl<S: AsRef<str>> From<S> for Style {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum InputType {
+    #[default]
     Hold,
     Toggle
 }
@@ -270,127 +301,144 @@ impl<S: AsRef<str>> From<S> for InputType {
     }
 }
 
+#[derive(Clone, Default)]
 pub struct SettingsContext {
     src: Arc<str>,
-    settings: Settings,
+    settings: Arc<Settings>,
 }
 
-impl Default for SettingsContext {
-    fn default() -> Self {
-        Self {
-            src: "".into(),
-            settings: Default::default(),
-        }
-    }
-}
-
-pub enum SCRes {
-    Ok(SettingsContext),
-    ParseErr(SettingsContext, anyhow::Error),
-    Err(anyhow::Error)
-}
-
-impl SCRes {
-    pub fn into_sc(self) -> Option<SettingsContext> {
-        match self {
-            SCRes::Ok(sc) => Some(sc),
-            SCRes::ParseErr(sc, _) => Some(sc),
-            SCRes::Err(_) => None,
-        }
-    }
-
-    pub fn into_sc_or(self, sc: SettingsContext) -> SettingsContext {
-        self.into_sc().unwrap_or(sc)
-    }
-
-    pub fn into_sc_or_else<F: FnOnce() -> SettingsContext>(self, f: F) -> SettingsContext {
-        self.into_sc().unwrap_or_else(f)
-    }
-
-    pub fn get_err(&self) -> Option<&anyhow::Error> {
-        match self {
-            SCRes::Ok(_) => None,
-            SCRes::ParseErr(_, err) => Some(err),
-            SCRes::Err(err) => Some(err),
-        }
-    }
-}
+lazy_static!(
+    // Loaded on first access, which is in init(). After that only the hot reload thread and save() do disk IO.
+    static ref SETTINGS_CACHE: ArcSwap<SettingsContext> = ArcSwap::from_pointee(
+        SettingsContext::open_toml(&paths::settings(), &SettingsContext::default()).unwrap_or_default()
+    );
+);
 
 impl SettingsContext {
-    pub fn open_toml() -> SCRes {
-        let settings_path = paths::settings();
-        let src = match read_to_string(&settings_path) {
-            Ok(src) => src,
+    /// Reads the settings at `path`. If they can't be parsed, `src` still tracks the file
+    /// while the settings stay as they were in `prev`.
+    fn open_toml(path: &Path, prev: &Self) -> io::Result<Self> {
+        let src = read_to_string(path)?;
+        let settings = match toml::from_str(&src) {
+            Ok(settings) => Arc::new(settings),
             Err(err) => {
-                tracing::error!("Tried to look for settings in {settings_path:?}, but encountered an error");
-                return SCRes::Err(err.into());
+                tracing::error!("Could not parse settings TOML, keeping the last valid settings (or the defaults): {err}");
+                prev.settings.clone()
             }
         };
-
-        match toml::from_str(&src) {
-            Ok(settings) => {
-                SCRes::Ok(Self {
-                    src: src.into(),
-                    settings,
-                })
-            }
-            Err(err) => {
-                SCRes::ParseErr(
-                    Self {
-                        src: src.into(),
-                        settings: Settings::default(),
-                    },
-                    err.into()
-                )
-            }
-        }
+        Ok(Self {
+            src: src.into(),
+            settings,
+        })
     }
 
-    pub fn read_or_default() -> RwLockReadGuard<'static, Self> {
-        run_every!("SettingsContext::read_or_default" every Duration::from_secs(1) => {
-            Self::load();
-        });
-
-        SETTINGS_CACHE.read().expect("Could not acquire settings cache")
-    }
-
-    fn load() {
-        let sc = SettingsContext::open_toml();
-        if let Some(err) = sc.get_err() {
-            tracing::error!("Could not open settings TOML, using default settings instead: {err}");
-        }
-        let ctx = sc.into_sc_or_else(SettingsContext::default);
-        *SETTINGS_CACHE.write().expect("Could not acquire settings cache") = ctx;
+    pub fn read_or_default() -> Arc<Self> {
+        SETTINGS_CACHE.load_full()
     }
 
     pub fn save(text: &str) {
         let path = paths::settings();
-        if let Err(err) = write(path, text) {
-            tracing::error!("Error saving settings: {err}");
+        let saved = write(&path, text)
+            .and_then(|()| Self::open_toml(&path, &Self::read_or_default()));
+        match saved {
+            Ok(ctx) => SETTINGS_CACHE.store(Arc::new(ctx)),
+            Err(err) => tracing::error!("Error saving settings: {err}"),
         }
-        Self::load();
     }
 }
 
-lazy_static!(
-    static ref SETTINGS_CACHE: Arc<RwLock<SettingsContext>> = Arc::new(RwLock::new(SettingsContext::default()));
-);
-impl Settings {
-    pub fn read_or_default() -> Self {
-        run_every!("Settings::read_or_default" every Duration::from_secs(1) => {
-            let sc = SettingsContext::open_toml();
-            if let Some(err) = sc.get_err() {
-                tracing::error!("Could not open settings TOML, using default settings instead: {err}");
-            }
-            let ctx = sc.into_sc_or_else(SettingsContext::default);
-            let out = ctx.settings.clone();
-            *SETTINGS_CACHE.write().expect("Could not acquire settings cache") = ctx;
-            return out;
-        });
+struct SettingsWatcher {
+    path: PathBuf,
+    /// Modification time and length of the file when it was last loaded.
+    seen: Option<(SystemTime, u64)>,
+    last_error: Option<io::ErrorKind>,
+}
 
-        SETTINGS_CACHE.read().expect("Could not acquire settings cache").settings.clone()
+impl SettingsWatcher {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            seen: None,
+            last_error: None,
+        }
     }
-    
+
+    /// Returns the new settings if the file changed since the last successful load.
+    fn poll(&mut self, prev: &SettingsContext) -> Option<SettingsContext> {
+        match self.try_poll(prev) {
+            Ok(ctx) => {
+                self.last_error = None;
+                ctx
+            }
+            Err(err) => {
+                // This is retried on every poll, so only log when the error changes
+                if self.last_error.replace(err.kind()) != Some(err.kind()) {
+                    tracing::error!("Could not read settings in {:?}, keeping the last valid settings (or the defaults): {err}", self.path);
+                }
+                None
+            }
+        }
+    }
+
+    fn try_poll(&mut self, prev: &SettingsContext) -> io::Result<Option<SettingsContext>> {
+        // Has to come before the read, so that a write during the read is picked up by the next poll
+        let metadata = metadata(&self.path)?;
+        let current = (metadata.modified()?, metadata.len());
+        if self.seen == Some(current) {
+            return Ok(None);
+        }
+        let ctx = SettingsContext::open_toml(&self.path, prev)?;
+        self.seen = Some(current);
+        Ok(Some(ctx))
+    }
+}
+
+/// Reloads the settings in the background whenever the file changes. The first poll always loads,
+/// so errors from before the log file existed are logged too.
+pub fn start_hot_reload() {
+    let mut watcher = SettingsWatcher::new(paths::settings());
+    let spawned = std::thread::Builder::new()
+        .name("spellwheel-settings".to_string())
+        .spawn(move || loop {
+            if let Some(ctx) = watcher.poll(&SettingsContext::read_or_default()) {
+                SETTINGS_CACHE.store(Arc::new(ctx));
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        });
+    if let Err(err) = spawned {
+        tracing::error!("Could not start settings hot reload: {err}");
+    }
+}
+
+/// Settings strings parsed once per load, since input hooks check these on every call.
+#[derive(Clone, Copy, Default)]
+struct ParsedSettings {
+    spells_key_ingame: bool,
+    quick_items_key_ingame: bool,
+    spell_wheel_input_type: InputType,
+    item_wheel_input_type: InputType,
+    style: Style,
+    item_names: ItemNames,
+}
+
+impl ParsedSettings {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            spells_key_ingame: settings.spells_key.eq_ignore_ascii_case("ingame"),
+            quick_items_key_ingame: settings.quick_items_key.eq_ignore_ascii_case("ingame"),
+            spell_wheel_input_type: settings.spell_wheel_input_type.as_str().into(),
+            item_wheel_input_type: settings.item_wheel_input_type.as_str().into(),
+            style: settings.style.as_str().into(),
+            item_names: settings.item_names.as_str().into(),
+        }
+    }
+}
+
+impl Settings {
+    pub fn read_or_default() -> Arc<Self> {
+        SETTINGS_CACHE.load().settings.clone()
+    }
+
     pub fn mods(&self) -> &[String] {
         match (self.mods.is_empty(), self.modded_spells.is_empty()) {
             (true, true) => &[],
@@ -409,19 +457,27 @@ impl Settings {
     }
 
     pub fn item_names(&self) -> ItemNames {
-        self.item_names.as_str().into()
+        self.parsed.item_names
     }
 
     pub fn style(&self) -> Style {
-        self.style.as_str().into()
+        self.parsed.style
+    }
+
+    pub fn spells_key_ingame(&self) -> bool {
+        self.parsed.spells_key_ingame
+    }
+
+    pub fn quick_items_key_ingame(&self) -> bool {
+        self.parsed.quick_items_key_ingame
     }
 
     pub fn spell_wheel_input_type(&self) -> InputType {
-        self.spell_wheel_input_type.as_str().into()
+        self.parsed.spell_wheel_input_type
     }
 
     pub fn item_wheel_input_type(&self) -> InputType {
-        self.item_wheel_input_type.as_str().into()
+        self.parsed.item_wheel_input_type
     }
     
     // Returns the highlight time t normalized. Takes into account self.highlight_time = 0.
@@ -435,5 +491,140 @@ impl Settings {
         } else {
             t / self.highlight_time
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{remove_file, File};
+
+    fn parse(src: &str) -> Settings {
+        toml::from_str(src).unwrap()
+    }
+
+    struct TempToml(PathBuf);
+
+    impl TempToml {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("spellwheel-{}-{name}.toml", std::process::id())))
+        }
+    }
+
+    impl Drop for TempToml {
+        fn drop(&mut self) {
+            let _ = remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn defaults_are_parsed() {
+        let settings = Settings::default();
+        assert!(settings.spells_key_ingame());
+        assert!(settings.quick_items_key_ingame());
+        assert_eq!(settings.spell_wheel_input_type(), InputType::Hold);
+        assert_eq!(settings.item_wheel_input_type(), InputType::Hold);
+        assert_eq!(settings.style(), Style::Pretty);
+        assert_eq!(settings.item_names(), ItemNames::Show);
+    }
+
+    #[test]
+    fn deserialized_strings_are_parsed_case_insensitively() {
+        let settings = parse(r#"
+            spells_key = "InGame"
+            quick_items_key = "TAB"
+            spell_wheel_input_type = "ToGGle"
+            item_wheel_input_type = "nonsense"
+            style = "SIMPLE"
+            item_names = "Center"
+        "#);
+        assert!(settings.spells_key_ingame());
+        assert!(!settings.quick_items_key_ingame());
+        assert_eq!(settings.spell_wheel_input_type(), InputType::Toggle);
+        assert_eq!(settings.item_wheel_input_type(), InputType::Hold);
+        assert_eq!(settings.style(), Style::Simple);
+        assert_eq!(settings.item_names(), ItemNames::Center);
+    }
+
+    fn slowdown(settings: &Settings) -> (bool, f32, Option<f32>, f32) {
+        (
+            settings.slowdown_enabled, settings.slowdown_factor,
+            settings.item_slowdown_factor, settings.slowdown_ease_time,
+        )
+    }
+
+    #[test]
+    fn slowdown_settings() {
+        assert_eq!(slowdown(&parse("")), (true, 0.25, None, 0.15));
+        assert_eq!(slowdown(&parse("
+            slowdown_enabled = false
+            slowdown_factor = 0.1
+            item_slowdown_factor = 0.5
+            slowdown_ease_time = 0.0
+        ")), (false, 0.1, Some(0.5), 0.0));
+    }
+
+    #[test]
+    fn shipped_toml_matches_slowdown_defaults() {
+        let src = include_str!("../../build/spellwheel.toml");
+        assert_eq!(slowdown(&parse(src)), slowdown(&Settings::default()));
+        // item_slowdown_factor isn't set by default, so there's only an example
+        for key in ["slowdown_enabled", "slowdown_factor", "# item_slowdown_factor", "slowdown_ease_time"] {
+            let is_present = src.lines().any(|line| line.split_once(" = ").is_some_and(|(name, _)| name == key));
+            assert!(is_present, "{key} is missing");
+        }
+    }
+
+    #[test]
+    fn parse_error_keeps_last_valid_settings() {
+        let file = TempToml::new("parse-error");
+        let mut watcher = SettingsWatcher::new(file.0.clone());
+
+        write(&file.0, "slowdown_factor = 0.5").unwrap();
+        let valid = watcher.poll(&SettingsContext::default()).unwrap();
+        assert_eq!(valid.settings.slowdown_factor, 0.5);
+
+        write(&file.0, "slowdown_factor = ").unwrap();
+        let invalid = watcher.poll(&valid).unwrap();
+        assert_eq!(invalid.settings.slowdown_factor, 0.5);
+        assert_eq!(&*invalid.src, "slowdown_factor = ");
+    }
+
+    #[test]
+    fn only_reloads_when_the_file_changes() {
+        let file = TempToml::new("changes");
+        let mut watcher = SettingsWatcher::new(file.0.clone());
+        let prev = SettingsContext::default();
+
+        write(&file.0, "slowdown_factor = 0.5").unwrap();
+        assert!(watcher.poll(&prev).is_some());
+        assert!(watcher.poll(&prev).is_none());
+
+        // Same length, so this only differs by modification time
+        write(&file.0, "slowdown_factor = 0.6").unwrap();
+        File::options().write(true).open(&file.0).unwrap()
+            .set_modified(SystemTime::now() + Duration::from_secs(5)).unwrap();
+        assert_eq!(watcher.poll(&prev).unwrap().settings.slowdown_factor, 0.6);
+        assert!(watcher.poll(&prev).is_none());
+    }
+
+    #[test]
+    fn read_errors_are_retried() {
+        let file = TempToml::new("read-error");
+        let mut watcher = SettingsWatcher::new(file.0.clone());
+        let prev = SettingsContext::default();
+
+        assert!(watcher.poll(&prev).is_none());
+        assert_eq!(watcher.last_error, Some(io::ErrorKind::NotFound));
+
+        // Exists, but isn't readable as text. Must not count as seen
+        write(&file.0, [0xFF, 0xFE]).unwrap();
+        assert!(watcher.poll(&prev).is_none());
+        assert_eq!(watcher.seen, None);
+        assert_eq!(watcher.last_error, Some(io::ErrorKind::InvalidData));
+
+        write(&file.0, "slowdown_factor = 0.5").unwrap();
+        assert_eq!(watcher.poll(&prev).unwrap().settings.slowdown_factor, 0.5);
+        assert_eq!(watcher.last_error, None);
     }
 }

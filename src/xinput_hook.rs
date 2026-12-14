@@ -8,6 +8,7 @@ use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryA};
 use windows::Win32::UI::Input::XboxController::{XInputGetCapabilities, XINPUT_FLAG_ALL, XINPUT_GAMEPAD, XINPUT_STATE};
 use crate::debugging::{add_to_screen_debug, is_debugging};
 use crate::settings::Settings;
+use crate::sync::RwLockExt;
 
 // Lazy static to prevent bullshittery
 lazy_static!(
@@ -17,7 +18,7 @@ lazy_static!(
 );
 
 pub fn get_xinput_gamepad_state() -> XINPUT_GAMEPAD {
-    HOOKED_STATE.read().expect("Couldn't read HOOKED_STATE").Gamepad
+    HOOKED_STATE.read_or_recover().Gamepad
 }
 
 pub fn set_suppress_camera(suppress_camera: bool) {
@@ -35,7 +36,7 @@ fn hooked_xinput_get_state(
     unsafe {
         let result = XInputHook.call(user_index, state);
 
-        *HOOKED_STATE.write().expect("Couldn't write to HOOKED_STATE") = *state;
+        *HOOKED_STATE.write_or_recover() = *state;
 
         let suppress_camera = SUPPRESS_CAMERA.load(Ordering::Relaxed);
         if is_debugging() {

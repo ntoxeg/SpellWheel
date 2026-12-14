@@ -10,6 +10,7 @@ use windows::core::s;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetModuleHandleW, GetProcAddress};
 use crate::get_tick;
 use crate::settings::display_settings::display_settings_open;
+use crate::sync::RwLockExt;
 
 lazy_static!(
     static ref INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -32,11 +33,11 @@ impl Scroll {
 }
 
 fn scroll(scroll: i16) {
-    SCROLL_ACCUM.write().expect("Couldn't acquire SCROLL_ACCUM").push(Scroll::new(scroll));
+    SCROLL_ACCUM.write_or_recover().push(Scroll::new(scroll));
 }
 
 pub fn get_scroll() -> Vec<Scroll> {
-    SCROLL_ACCUM.read().expect("Couldn't acquire SCROLL_ACCUM").clone()
+    SCROLL_ACCUM.read_or_recover().clone()
 }
 
 pub fn scrolled(up: bool) -> bool {

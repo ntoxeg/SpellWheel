@@ -2,6 +2,7 @@ use crate::gamepad::{GamepadButtons, GamepadState, gamepad_state};
 use crate::keyboard;
 use crate::keyboard::hook::scrolled;
 use crate::settings::Settings;
+use crate::sync::RwLockExt;
 use bitfield::bitfield;
 use eldenring::cs::{CSInGamePad, UserInputKey};
 use lazy_static::lazy_static;
@@ -26,11 +27,11 @@ pub fn set_item_bindings(physical_keys: PhysicalKeys) {
 }
 
 pub fn get_spell_bindings() -> PhysicalKeys {
-	*SPELL_BINDINGS.read().expect("Couldn't acquire SPELL_BINDINGS")
+	*SPELL_BINDINGS.read_or_recover()
 }
 
 pub fn get_item_bindings() -> PhysicalKeys {
-	*ITEM_BINDINGS.read().expect("Couldn't acquire ITEM_BINDINGS")
+	*ITEM_BINDINGS.read_or_recover()
 }
 
 pub struct Bindings {

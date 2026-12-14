@@ -15,3 +15,23 @@ must be <em>01_common.tpf.dcx</em> and <em>01_common.sblytbnd.dcx</em> files.<br
 These files are contain the compressed icon bytes and the icon atlas data respectively.
 This method is supported by both Convergence and Reforged.
 </p>
+
+<h2>Slowdown</h2>
+<p>
+The game slows down while a wheel is open, and goes back to its previous speed once the wheel closes.<br>
+It never slows down while Seamless Co-op is loaded, since that would desync the session.<br>
+These are the settings for it in <em>spellwheel.toml</em>:
+</p>
+<ul>
+<li><em>slowdown_enabled</em>: whether to slow the game down at all.</li>
+<li><em>slowdown_factor</em>: the game speed while a wheel is open, from 0.01 to 1.0. Default is 0.25, a quarter of the normal speed.</li>
+<li><em>item_slowdown_factor</em>: a different game speed for the item wheel. Not set by default.</li>
+<li><em>slowdown_ease_time</em>: how many seconds it takes to slow down and to get back to normal.</li>
+</ul>
+
+<h2>Building</h2>
+<p>
+You need Rust and the MSVC build tools. The nightly version of Rust is pinned in <em>rust-toolchain.toml</em>,
+because the <em>static-detour</em> feature of <em>retour</em> only compiles on nightly.<br>
+Run <em>cargo build --release</em>, which creates <em>target/release/spellwheel.dll</em>.
+</p>

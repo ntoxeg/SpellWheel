@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::debugging::{add_to_screen_debug, is_debugging};
+use crate::sync::MutexExt;
 use crate::xinput_hook::get_xinput_gamepad_state;
 use crate::PROGRAM_START;
 use std::time::{Duration, Instant};
@@ -158,7 +159,7 @@ pub fn update_gamepad_state() {
 
 pub fn gamepad_state() -> GamepadState {
     match GAMEPAD_STATE.get() {
-        Some(gamepad_state) => gamepad_state.lock().expect("Couldn't get GAMEPAD_STATW").clone(),
+        Some(gamepad_state) => gamepad_state.lock_or_recover().clone(),
         None => {
             tracing::error!("gamepad_data called before GAMEPAD_STATE was initialized");
             GamepadState::new()
