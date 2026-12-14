@@ -1,15 +1,18 @@
 pub mod display_settings;
+pub mod editor_base;
 pub mod visual_toml_parser;
 
 use crate::debugging::run_once;
 use arc_swap::ArcSwap;
 use lazy_static::lazy_static;
-use std::fs::{metadata, read_to_string, write};
+use std::fs::{metadata, read_to_string};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use crate::paths;
+use crate::settings::editor_base::{EditorBase, SaveResult};
+use crate::sync::MutexExt;
 
 macro_rules! settings {
     ($($name:ident: $t:ty),*$(,)?) => {
@@ -305,6 +308,8 @@ impl<S: AsRef<str>> From<S> for InputType {
 pub struct SettingsContext {
     src: Arc<str>,
     settings: Arc<Settings>,
+    /// Whether `src` couldn't be parsed, so `settings` are older than it
+    has_error: bool,
 }
 
 lazy_static!(
@@ -312,37 +317,63 @@ lazy_static!(
     static ref SETTINGS_CACHE: ArcSwap<SettingsContext> = ArcSwap::from_pointee(
         SettingsContext::open_toml(&paths::settings(), &SettingsContext::default()).unwrap_or_default()
     );
+    // Held from accessing the file until SETTINGS_CACHE is updated, so that the hot reload thread can't
+    // replace what save() stored with what it read before that
+    static ref SETTINGS_FILE: Mutex<()> = Mutex::new(());
 );
 
 impl SettingsContext {
     /// Reads the settings at `path`. If they can't be parsed, `src` still tracks the file
     /// while the settings stay as they were in `prev`.
     fn open_toml(path: &Path, prev: &Self) -> io::Result<Self> {
-        let src = read_to_string(path)?;
-        let settings = match toml::from_str(&src) {
-            Ok(settings) => Arc::new(settings),
+        Ok(Self::parse_toml(&read_to_string(path)?, prev))
+    }
+
+    fn parse_toml(src: &str, prev: &Self) -> Self {
+        let (settings, has_error) = match toml::from_str(src) {
+            Ok(settings) => (Arc::new(settings), false),
             Err(err) => {
                 tracing::error!("Could not parse settings TOML, keeping the last valid settings (or the defaults): {err}");
-                prev.settings.clone()
+                (prev.settings.clone(), true)
             }
         };
-        Ok(Self {
+        Self {
             src: src.into(),
             settings,
-        })
+            has_error,
+        }
     }
 
     pub fn read_or_default() -> Arc<Self> {
         SETTINGS_CACHE.load_full()
     }
 
-    pub fn save(text: &str) {
-        let path = paths::settings();
-        let saved = write(&path, text)
-            .and_then(|()| Self::open_toml(&path, &Self::read_or_default()));
-        match saved {
-            Ok(ctx) => SETTINGS_CACHE.store(Arc::new(ctx)),
-            Err(err) => tracing::error!("Error saving settings: {err}"),
+    /// Saves the text of the settings editor, see [EditorBase::save]. Text with errors is saved too, so that
+    /// no work gets lost.
+    pub fn save(text: &str, base: &mut EditorBase) -> SaveResult {
+        let _guard = SETTINGS_FILE.lock_or_recover();
+        let result = match base.save(&paths::settings(), text, Instant::now()) {
+            Ok(true) => {
+                let ctx = Self::parse_toml(text, &Self::read_or_default());
+                let has_error = ctx.has_error;
+                SETTINGS_CACHE.store(Arc::new(ctx));
+                if has_error { SaveResult::SavedWithError } else { SaveResult::Saved }
+            }
+            Ok(false) => SaveResult::Conflict,
+            Err(err) => SaveResult::Failed(err),
+        };
+        match result {
+            SaveResult::Saved => tracing::info!("{result}"),
+            SaveResult::SavedWithError | SaveResult::Conflict => tracing::warn!("{result}"),
+            SaveResult::Failed(_) => tracing::error!("{result}"),
+        }
+        result
+    }
+
+    fn reload_if_changed(watcher: &mut SettingsWatcher) {
+        let _guard = SETTINGS_FILE.lock_or_recover();
+        if let Some(ctx) = watcher.poll(&Self::read_or_default()) {
+            SETTINGS_CACHE.store(Arc::new(ctx));
         }
     }
 }
@@ -400,9 +431,7 @@ pub fn start_hot_reload() {
     let spawned = std::thread::Builder::new()
         .name("spellwheel-settings".to_string())
         .spawn(move || loop {
-            if let Some(ctx) = watcher.poll(&SettingsContext::read_or_default()) {
-                SETTINGS_CACHE.store(Arc::new(ctx));
-            }
+            SettingsContext::reload_if_changed(&mut watcher);
             std::thread::sleep(Duration::from_secs(1));
         });
     if let Err(err) = spawned {
@@ -497,16 +526,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs::{remove_file, File};
+    use std::fs::{remove_file, write, File};
 
     fn parse(src: &str) -> Settings {
         toml::from_str(src).unwrap()
     }
 
-    struct TempToml(PathBuf);
+    pub struct TempToml(pub PathBuf);
 
     impl TempToml {
-        fn new(name: &str) -> Self {
+        pub fn new(name: &str) -> Self {
             Self(std::env::temp_dir().join(format!("spellwheel-{}-{name}.toml", std::process::id())))
         }
     }
@@ -583,11 +612,13 @@ mod tests {
         write(&file.0, "slowdown_factor = 0.5").unwrap();
         let valid = watcher.poll(&SettingsContext::default()).unwrap();
         assert_eq!(valid.settings.slowdown_factor, 0.5);
+        assert!(!valid.has_error);
 
         write(&file.0, "slowdown_factor = ").unwrap();
         let invalid = watcher.poll(&valid).unwrap();
         assert_eq!(invalid.settings.slowdown_factor, 0.5);
         assert_eq!(&*invalid.src, "slowdown_factor = ");
+        assert!(invalid.has_error);
     }
 
     #[test]

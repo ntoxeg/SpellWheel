@@ -49,7 +49,7 @@ pub fn scrolled(up: bool) -> bool {
 
 pub fn reset_scroll() {
     let tick = get_tick();
-    SCROLL_ACCUM.write().expect("Couldn't acquire SCROLL_ACCUM").retain(|scroll| scroll.tick >= tick - 1);
+    SCROLL_ACCUM.write_or_recover().retain(|scroll| scroll.tick >= tick.saturating_sub(1));
 }
 
 type GetDeviceStateFn = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
@@ -77,8 +77,9 @@ pub unsafe fn install_dinput_hook() -> anyhow::Result<()> {
     let target: GetDeviceStateFn = mem::transmute(*vtbl.add(9));
 
     let hook = GenericDetour::new(target, get_device_state_detour)?;
-    hook.enable()?;
+    // The detour unwraps this, so it has to be set before enabling the hook
     let _ = STATE_HOOK.set(hook);
+    STATE_HOOK.get().unwrap().enable()?;
     Ok(())
 }
 type GetRawInputDataFn = unsafe extern "system" fn(isize, u32, *mut c_void, *mut u32, u32) -> u32;
@@ -115,8 +116,9 @@ pub unsafe fn install_raw_input_hook() -> anyhow::Result<()> {
     let addr = GetProcAddress(user32, s!("GetRawInputData")).ok_or_else(|| anyhow::anyhow!("no GetRawInputData"))?;
     let target: GetRawInputDataFn = mem::transmute(addr);
     let hook = GenericDetour::new(target, get_raw_input_data_detour)?;
-    hook.enable()?;
+    // The detour unwraps this, so it has to be set before enabling the hook
     let _ = RAW_HOOK.set(hook);
+    RAW_HOOK.get().unwrap().enable()?;
     Ok(())
 }
 
@@ -131,4 +133,18 @@ pub fn install_keyboard_and_mouse_hooks() {
         tracing::error!("Error installing mouse hook: {err}");
     }
     INSTALLED.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_survives_reset_at_tick_0() {
+        // Nothing ticks in tests
+        assert_eq!(get_tick(), 0);
+        scroll(120);
+        reset_scroll();
+        assert_eq!(get_scroll(), [Scroll { amount: 120, tick: 0 }]);
+    }
 }

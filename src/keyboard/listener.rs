@@ -31,8 +31,10 @@ impl Listener {
 pub struct ListenerStatus(Arc<AtomicBool>);
 
 impl ListenerStatus {
-	pub fn is_active(&self) -> bool {
-		self.0.load(Ordering::Relaxed)
+	/// Whether the listener was activated. This consumes the activation, since several frames can be rendered
+	/// within the tick that it lasts for.
+	pub fn take_activation(&self) -> bool {
+		self.0.swap(false, Ordering::Relaxed)
 	}
 }
 
@@ -96,5 +98,21 @@ pub fn static_listener<F>(name: String, listener_fn: F) -> ListenerStatus where 
 		let status = ListenerStatus(Arc::new(AtomicBool::new(false)));
 		listeners.push((Some(name), (listener_fn(), status.clone())));
 		status
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn activation_is_taken_once() {
+		let status = ListenerStatus(Arc::new(AtomicBool::new(false)));
+		assert!(!status.take_activation());
+		for _ in 0..2 {
+			status.0.store(true, Ordering::Relaxed);
+			assert!(status.take_activation());
+			assert!(!status.take_activation());
+		}
 	}
 }

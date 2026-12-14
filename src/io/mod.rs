@@ -9,6 +9,7 @@ use crate::{in_menus, keyboard};
 use eldenring::cs::{CSInGamePad, UserInputKey};
 use eldenring::fd4::FD4PadManager;
 use fromsoftware_shared::FromStatic;
+use hudhook::hooks::dx12::has_init_failed;
 use hudhook::windows::Win32::System::Threading::GetCurrentProcessId;
 use hudhook::windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CAPITAL, VK_TAB};
 use hudhook::windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -54,7 +55,15 @@ pub fn is_event_action_held() -> bool {
 	})
 }
 
+/// Whether the overlay is disabled for good. The wheels would be invisible, so input has to be left to the game.
+pub fn has_overlay_failed() -> bool {
+	has_init_failed()
+}
+
 pub fn io_selected_wheel_type(pad: Option<&CSInGamePad>) -> WheelType {
+	if has_overlay_failed() {
+		return WheelType::None;
+	}
 	if in_menus() {
 		if is_debugging() {
 			add_to_screen_debug("Player in menus".to_string());
@@ -188,7 +197,8 @@ pub fn io_selected_wheel_type(pad: Option<&CSInGamePad>) -> WheelType {
 }
 
 fn is_wheel_open_key_pressed(wheel_type: WheelType, mut prev_key: MutexGuard<Option<String>>, key: String, raw_key_default: &VIRTUAL_KEY) -> Option<WheelType> {
-	let key_changed = matches!(&*prev_key, Some(prev_key) if prev_key != &key);
+	// Also true the first time, so that a key that's invalid from the start gets logged
+	let key_changed = prev_key.as_ref() != Some(&key);
 	let key_code = *KEYS.get(key.to_uppercase().as_str())
 		.unwrap_or_else(|| {
 			if key_changed {

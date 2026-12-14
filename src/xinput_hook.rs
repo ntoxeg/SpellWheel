@@ -35,6 +35,9 @@ fn hooked_xinput_get_state(
 ) -> u32 {
     unsafe {
         let result = XInputHook.call(user_index, state);
+        if state.is_null() {
+            return result;
+        }
 
         *HOOKED_STATE.write_or_recover() = *state;
 
@@ -43,7 +46,7 @@ fn hooked_xinput_get_state(
             add_to_screen_debug(format!("Camera suppressed? = {suppress_camera}"));
             add_to_screen_debug(format!("Original state: {:?}", (*state).Gamepad));
         }
-        if suppress_camera && !state.is_null() {
+        if suppress_camera {
             (*state).Gamepad.sThumbRX = 0;
             (*state).Gamepad.sThumbRY = 0;
         }

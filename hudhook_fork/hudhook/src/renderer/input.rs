@@ -3,6 +3,8 @@
 use std::ffi::c_void;
 use std::mem::size_of;
 
+use imgui::internal::RawCast;
+use imgui::sys::ImGuiIO_AddInputCharacterUTF16;
 use imgui::{Io, Key, MouseButton};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -267,6 +269,21 @@ fn handle_input(io: &mut Io, state: u32, WPARAM(wparam): WPARAM, LPARAM(lparam):
     // TODO: Workarounds https://github.com/ocornut/imgui/blob/da29b776eed289db16a8527e5f16a0e1fa540251/backends/imgui_impl_win32.cpp#L263
 }
 
+// Handle WM_CHAR events.
+//
+// The characters are UTF-16, so one above U+FFFF comes as two messages, which
+// ImGui joins. A second half without the first one is ignored, since ImGui
+// would pass it on and it would end up as invalid UTF-8 in the edited String.
+fn handle_char(io: &mut Io, WPARAM(wparam): WPARAM) {
+    let Ok(character) = u16::try_from(wparam) else {
+        return;
+    };
+    let io = unsafe { io.raw_mut() };
+    if io.InputQueueSurrogate != 0 || !(0xDC00..0xE000).contains(&character) {
+        unsafe { ImGuiIO_AddInputCharacterUTF16(io, character) };
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////
 // Window procedure
 ////////////////////////////////////////////////////////////////////////////////
@@ -343,7 +360,7 @@ pub fn imgui_wnd_proc_impl<T: RenderEngine>(
             let y = hiwordi(lparam as u32) as f32;
             io.add_mouse_pos_event([x, y]);
         },
-        WM_CHAR => io.add_input_character(char::from_u32(wparam as u32).unwrap()),
+        WM_CHAR => handle_char(io, WPARAM(wparam)),
         WM_SIZE => {
             pipeline.resize(loword(lparam as u32) as u32, hiword(lparam as u32) as u32);
         },

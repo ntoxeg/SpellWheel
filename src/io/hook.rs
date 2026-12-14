@@ -3,6 +3,7 @@ use retour::GenericDetour;
 use std::sync::OnceLock;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use crate::game_interface::poll_use_quick_item;
+use crate::io::has_overlay_failed;
 use crate::io::bindings::{get_item_bindings, get_spell_bindings};
 use crate::settings::{InputType, Settings};
 
@@ -73,6 +74,10 @@ const INPUT_HOOK_TARGETS: [InputHookTarget; NUM_HOOKS] = [
 static INPUT_HOOKS: [OnceLock<GenericDetour<GenericHookFn>>; NUM_HOOKS] = [const { OnceLock::new() }; NUM_HOOKS];
 
 unsafe extern "C" fn generic_hook<const I: usize>(a: usize, b: usize, c: usize, d: usize) -> usize {
+	if has_overlay_failed() {
+		return INPUT_HOOKS[I].get().unwrap().call(a, b, c, d);
+	}
+
 	let settings = Settings::read_or_default();
 
 	let target = &INPUT_HOOK_TARGETS[I];
@@ -261,6 +266,9 @@ unsafe fn install_input_hooks(base: usize) {
 pub fn uninstall_io_hooks() {
 	unsafe {
 		for h in INPUT_HOOKS.iter().filter_map(|h| h.get()) {
+			let _ = h.disable();
+		}
+		if let Some(h) = ITEM_HOOK.get() {
 			let _ = h.disable();
 		}
 	}

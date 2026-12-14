@@ -42,7 +42,8 @@ pub fn find_close(s: &str, from: usize, delim: &str, escapes: bool) -> Option<us
     let mut i = from;
     while i < b.len() {
         if escapes && b[i] == b'\\' { i += 2; continue; }
-        if s[i..].starts_with(delim) { return Some(i + delim.len()); }
+        // i can be inside a multi-byte character, so this can't slice s. The delimiters are ASCII
+        if b[i..].starts_with(delim.as_bytes()) { return Some(i + delim.len()); }
         i += 1;
     }
     None
@@ -160,5 +161,30 @@ impl SettingsError {
             col_end: end - line_start,
             msg: e.message().to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The text of every span. The slicing panics if a span doesn't lie on character boundaries
+    fn span_texts(src: &str) -> Vec<&str> {
+        src.split('\n').zip(parse_toml(src))
+            .flat_map(|(line, spans)| spans.into_iter().map(move |span| &line[span.start..span.end]))
+            .collect()
+    }
+
+    #[test]
+    fn non_ascii_text() {
+        assert_eq!(span_texts(r#"a = "żółć" # ł"#), ["a", "=", r#""żółć""#, "# ł"]);
+        assert_eq!(span_texts("a = '日本' # ł"), ["a", "=", "'日本'", "# ł"]);
+        assert_eq!(span_texts("a = \"\"\"ż\n日\"本\n🗡\"\"\" # ł"), ["a", "=", "\"\"\"ż", "日\"本", "🗡\"\"\"", "# ł"]);
+        assert_eq!(span_texts("a = '''ż\n日'本\n🗡''' # ł"), ["a", "=", "'''ż", "日'本", "🗡'''", "# ł"]);
+        // A backslash skips a single byte, so it ends up inside the character
+        assert_eq!(span_texts(r#"a = "\日\"本" # ł"#), ["a", "=", r#""\日\"本""#, "# ł"]);
+        // Unclosed, e.g. while typing
+        assert_eq!(span_texts(r#"a = "ż # ł"#), ["a", "=", r#""ż # ł"#]);
+        assert_eq!(span_texts("\"ż\" = { ł = 'ż' }"), ["\"ż\"", "=", "{", "ł", "=", "'ż'", "}"]);
     }
 }

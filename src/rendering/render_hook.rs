@@ -16,6 +16,8 @@ use ordered_float::OrderedFloat;
 use crate::game_interface::queue_use_quick_item;
 use crate::gamepad::using_controller;
 use crate::icons::texture_manager::TextureManager;
+use crate::in_menus;
+use crate::io::is_game_focused;
 use crate::rendering::popup_renderer::{add_popup, draw_popups};
 use crate::settings::display_settings::{DisplaySettings, display_settings_open};
 
@@ -61,6 +63,13 @@ impl RenderHook {
             WheelType::None => {}
         }
     }
+}
+
+/// Whether a wheel that just closed was released by the player. Menus, loading screens and the settings
+/// editor close it as well, and so does losing focus, e.g. with Alt+Tab: keys and mouse buttons only count as
+/// held while the game is focused, and Windows 10 and later don't send controller input to unfocused windows.
+fn was_wheel_released() -> bool {
+    !in_menus() && !display_settings_open() && is_game_focused()
 }
 
 impl RenderHook {
@@ -125,9 +134,8 @@ impl ImguiRenderLoop for RenderHook {
 
             if (self.prev_type != WheelType::None) && (wheel_type == WheelType::None) {
                 let item_highlighted = self.display_quick_items.iter().any(|di| di.is_highlighted);
-                // Opening the settings editor closes the wheel as well, but that's not a release
                 if self.prev_type == WheelType::QuickItems && settings.use_item_on_release && item_highlighted
-                    && !display_settings_open() {
+                    && was_wheel_released() {
 
                     queue_use_quick_item();
                 }

@@ -141,11 +141,16 @@ impl InitializationContext {
 struct InitState {
     inner: Mutex<InitializationContext>,
     done: AtomicBool,
+    failed: AtomicBool,
 }
 
 impl InitState {
     const fn new() -> Self {
-        Self { inner: Mutex::new(InitializationContext::Empty), done: AtomicBool::new(false) }
+        Self {
+            inner: Mutex::new(InitializationContext::Empty),
+            done: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+        }
     }
 
     fn is_done(&self) -> bool {
@@ -161,9 +166,21 @@ impl InitState {
         self.done.store(true, Ordering::Release);
     }
 
+    fn has_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    // Give up on rendering until the next reset. Marking it as done too releases the swap
+    // chain and the command queue, and stops looking for them.
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.mark_done();
+    }
+
     fn reset(&self) {
         *self.inner.lock() = InitializationContext::Empty;
         self.done.store(false, Ordering::Release);
+        self.failed.store(false, Ordering::Release);
     }
 }
 
@@ -175,6 +192,11 @@ pub fn get_hwnd() -> Option<&'static usize> {
     HOOKED_HWND.get()
 }
 
+/// Whether the renderer couldn't be initialized, so nothing will be rendered until the hooks are applied again
+pub fn has_init_failed() -> bool {
+    INIT_STATE.has_failed()
+}
+
 static mut PIPELINE: OnceCell<Mutex<Pipeline<D3D12RenderEngine>>> = OnceCell::new();
 static mut RENDER_LOOP: OnceCell<Box<dyn ImguiRenderLoop + Send + Sync>> = OnceCell::new();
 
@@ -184,25 +206,42 @@ unsafe fn init_pipeline() -> Result<Mutex<Pipeline<D3D12RenderEngine>>> {
         return Err(Error::from_hresult(HRESULT(-1)));
     };
 
+    // This can't be retried: the render loop may have used up what it needs for initializing, and
+    // may hold textures of the engine that was dropped.
+    match create_pipeline(&swap_chain, &command_queue) {
+        Ok(pipeline) => {
+            INIT_STATE.mark_done();
+            Ok(Mutex::new(pipeline))
+        },
+        Err(e) => {
+            error!("Could not initialize the renderer, the overlay is disabled: {e:?}");
+            INIT_STATE.mark_failed();
+            Err(e)
+        },
+    }
+}
+
+unsafe fn create_pipeline(
+    swap_chain: &IDXGISwapChain3,
+    command_queue: &ID3D12CommandQueue,
+) -> Result<Pipeline<D3D12RenderEngine>> {
     let hwnd = unsafe { swap_chain.GetDesc() }?.OutputWindow;
-    HOOKED_HWND.set(unsafe { mem::transmute(hwnd) }).expect("Count not set HWND");
+    if HOOKED_HWND.set(hwnd.0 as usize).is_err() {
+        warn!("HWND was already captured");
+    }
 
     let mut ctx = Context::create();
-    let engine = D3D12RenderEngine::new(&command_queue, &mut ctx)?;
+    let engine = D3D12RenderEngine::new(command_queue, &mut ctx)?;
 
     let Some(render_loop) = RENDER_LOOP.take() else {
         error!("Render loop not yet initialized");
         return Err(Error::from_hresult(HRESULT(-1)));
     };
 
-    let pipeline = Pipeline::new(hwnd, ctx, engine, render_loop).map_err(|(e, render_loop)| {
+    Pipeline::new(hwnd, ctx, engine, render_loop).map_err(|(e, render_loop)| {
         RENDER_LOOP.get_or_init(move || render_loop);
         e
-    })?;
-
-    INIT_STATE.mark_done();
-
-    Ok(Mutex::new(pipeline))
+    })
 }
 
 fn render(swap_chain: &IDXGISwapChain3) -> Result<()> {
@@ -231,19 +270,22 @@ unsafe extern "system" fn dxgi_swap_chain_present_impl(
     flags: u32,
 ) -> HRESULT {
     let _hook_ejection_guard = HOOK_EJECTION_BARRIER.acquire_ejection_guard();
-    {
-        INIT_STATE.lock().insert_swap_chain(&swap_chain);
-    }
 
     let Trampolines { dxgi_swap_chain_present, .. } =
         TRAMPOLINES.get().expect("DirectX 12 trampolines uninitialized");
 
-    if let Err(e) = render(&swap_chain) {
-        util::print_dxgi_debug_messages();
-        if INIT_STATE.is_done() {
-            debug!("Render error: {e:?}");
-        } else {
-            error!("Render error: {e:?}");
+    if !INIT_STATE.has_failed() {
+        {
+            INIT_STATE.lock().insert_swap_chain(&swap_chain);
+        }
+
+        if let Err(e) = render(&swap_chain) {
+            util::print_dxgi_debug_messages();
+            if INIT_STATE.is_done() {
+                debug!("Render error: {e:?}");
+            } else {
+                error!("Render error: {e:?}");
+            }
         }
     }
 

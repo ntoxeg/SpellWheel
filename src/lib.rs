@@ -180,13 +180,16 @@ fn start(reload_handle: Handle<LevelFilter, Registry>) {
         tracing::error!("GAMEPAD_STATE should not be set before start");
     }
     tracing::info!("Running task");
-    tasks.run_recurring(
+    let task = tasks.run_recurring(
         move |fd4: &FD4TaskData| {
             tick(fd4, &reload_handle);
             guard!(slowdown::apply(););
         },
         CSTaskGroupIndex::MenuMan
     );
+    // Dropping the handle requests cancelling the task, which has to live as long as the game. That request
+    // only happens to be ignored by the current version of fromsoftware-rs
+    mem::forget(task);
     settings::start_hot_reload();
 }
 

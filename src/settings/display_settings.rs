@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F10, VK_LSHIFT};
+use crate::settings::editor_base::{EditorBase, editor_text};
 use crate::rendering::popup_renderer::add_popup;
 
 lazy_static!(
@@ -64,16 +65,18 @@ pub struct DisplaySettings {
     pub error: Option<SettingsError>,
     pub toml_parse: Vec<Vec<Span>>,
     pub reload_stage: u8,
+    pub base: EditorBase,
     pub listener: ListenerStatus,
     pub shown: bool,
 }
 
 impl DisplaySettings {
     pub fn new() -> Self {
-        let text = SettingsContext::read_or_default().src.replace("\r", "");
+        let text = editor_text(&SettingsContext::read_or_default().src);
         let error = None;
         let toml_parse = parse_toml(&text);
         let reload_stage = 0;
+        let base = EditorBase::new(&text);
         let listener = setup_listener(
             Listener::Released {
                 keys: Box::new([VK_LSHIFT.0 as i32, VK_F10.0 as i32]),
@@ -85,16 +88,29 @@ impl DisplaySettings {
             error,
             toml_parse,
             reload_stage,
+            base,
             listener,
             shown,
         }
     }
 
     pub fn update(&mut self) {
-        if self.listener.is_active() {
+        if self.listener.take_activation() {
             self.shown = !self.shown;
+            if self.shown {
+                self.reload_text();
+            }
         }
         IS_OPEN.store(self.shown, Ordering::Relaxed);
+    }
+
+    /// Loads the current settings, unless there are unsaved edits. Only call this when opening the editor:
+    /// while it's shown, ImGui would overwrite the new text with that of the active input box.
+    fn reload_text(&mut self) {
+        if let Some(text) = self.base.reopen(&self.text, &SettingsContext::read_or_default().src) {
+            self.text = text;
+            self.update_toml();
+        }
     }
 
     pub fn update_toml(&mut self) {
@@ -216,9 +232,8 @@ impl DisplaySettings {
                      save_button_max, save_button_text_pos, "Save") {
             tracing::info!("Saving settings...");
             add_popup("Saving settings...".to_string());
-            SettingsContext::save(&self.text);
-            tracing::info!("Settings saved");
-            add_popup("Settings saved".to_string());
+            let result = SettingsContext::save(&self.text, &mut self.base);
+            add_popup(result.to_string());
         }
         if Self::button(ui, draw_list, "##reload", reload_button_min,
                      reload_button_max, reload_button_text_pos, "Reload icons") {
